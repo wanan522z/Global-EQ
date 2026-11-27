@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.AlarmManager;
 import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -20,6 +21,8 @@ import android.os.SystemClock;
 
 public final class GlobalEqForegroundService extends Service {
     static final String ACTION_APPLY = "com.example.globalpeq.APPLY";
+    static final String ACTION_RECOVER_AFTER_TASK_REMOVED =
+            "com.example.globalpeq.RECOVER_AFTER_TASK_REMOVED";
     static final String ACTION_BOOTSTRAP_CAPTURE = "com.example.globalpeq.BOOTSTRAP_CAPTURE";
     static final String ACTION_PAUSE_SHIZUKU = "com.example.globalpeq.PAUSE_SHIZUKU";
     static final String EXTRA_CAPTURE_RESULT_CODE = "capture_result_code";
@@ -31,6 +34,8 @@ public final class GlobalEqForegroundService extends Service {
     static final String EXTRA_ADVANCED_MODE_CONFIG_JSON = "advanced_mode_config_json";
     private static final String CHANNEL_ID = "global_eq";
     private static final int NOTIFICATION_ID = 10;
+    private static final int TASK_REMOVAL_RECOVERY_REQUEST_CODE = 1010;
+    private static final long TASK_REMOVAL_RECOVERY_DELAY_MS = 250L;
     private static final long CAPTURE_UPDATE_DEBOUNCE_MS = 350L;
     private static final long CAPTURE_ROUTE_SUPPRESSION_AFTER_UNLOCK_MS = 2500L;
     private static final long CAPTURE_WAKE_RECOVERY_DELAY_MS =
@@ -59,6 +64,12 @@ public final class GlobalEqForegroundService extends Service {
     private long suppressCaptureRouteUpdatesUntilMs;
     private boolean systemEqPlaybackStateKnown;
     private boolean systemEqPlaybackActive;
+    /**
+     * True after this service instance has loaded and applied the user's enabled state. A task
+     * removal recovery alarm can be delivered to an already-running service; re-applying the full
+     * preset in that case needlessly rebuilds the audio effect while the UI task is disappearing.
+     */
+    private boolean processingStateApplied;
     private volatile boolean stopping;
     private final BroadcastReceiver screenStateReceiver = new BroadcastReceiver() {
         @Override
@@ -235,17 +246,37 @@ public final class GlobalEqForegroundService extends Service {
         }
         boolean appliedIntentState = (ACTION_APPLY.equals(action) || ACTION_BOOTSTRAP_CAPTURE.equals(action))
                 && applyStateFromIntent(intent);
-        Preset preset = appliedIntentState ? applyCurrentPresetState() : applySavedPreset();
+        boolean recoveringService = intent == null
+                || ACTION_RECOVER_AFTER_TASK_REMOVED.equals(action);
+
+        // The recovery alarm is a process-death fallback. If this service instance is still alive,
+        // its audio effects and capture pipeline are already the source of truth. Starting the
+        // service for the alarm must not run another preset apply on the main thread. A disabled
+        // master switch deliberately falls through so the normal shutdown path still runs.
+        if (recoveringService
+                && processingStateApplied
+                && repository != null
+                && repository.loadMasterEnabled()
+                && currentPreset != null
+                && currentPreset.enabled
+                && (!currentProcessingMode.requiresShizukuMute()
+                    || (captureEngine != null && captureEngine.hasProjection()))) {
+            return START_STICKY;
+        }
+        Preset preset = appliedIntentState
+                ? applyCurrentPresetState(false)
+                : applySavedPreset(recoveringService);
         if (!preset.enabled) {
             requestStopAllAndStopService();
             return START_NOT_STICKY;
         }
-        if (action == null
+        if (recoveringService
                 && currentProcessingMode.requiresShizukuMute()
                 && (captureEngine == null || !captureEngine.hasProjection())) {
             requestStopAllAndStopService();
             return START_NOT_STICKY;
         }
+        processingStateApplied = true;
         // The master switch represents the user's explicit request to keep the equalizer active.
         // Ask Android to recreate the foreground service after reclaiming the process. State that
         // can be restored without an Activity (system EQ/global DSP) is loaded from the repository
@@ -260,11 +291,17 @@ public final class GlobalEqForegroundService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // Pressing Home still leaves the foreground service running for device auto-switching.
-        // Swiping the task away is an explicit close: synchronously release the session-0/player
-        // EQ and DVC VolumeFX before stopping the service. Keeping them alive here made a later
-        // Activity launch attach another chain on top of the abandoned one on some vendor ROMs.
-        requestStopAllAndStopService();
+        // Removing the Activity from Recents only closes the UI. The enabled master switch is the
+        // user's explicit request to keep EQ and device auto-switching alive, so do not translate
+        // a task swipe into a service stop. stopWithTask=false keeps this foreground instance and
+        // START_STICKY asks Android to recreate it if the process is reclaimed afterwards.
+        // Reopening the Activity sends ACTION_APPLY to this same service instance; it does not
+        // create a second service or a second independent effect owner.
+        if (!stopping && repository != null && repository.loadMasterEnabled()) {
+            repository.saveServiceActive(true);
+            restoreActivityAfterTaskRemoved();
+            scheduleTaskRemovalRecovery();
+        }
         super.onTaskRemoved(rootIntent);
     }
 
@@ -289,9 +326,9 @@ public final class GlobalEqForegroundService extends Service {
         super.onDestroy();
     }
 
-    private Preset applySavedPreset() {
+    private Preset applySavedPreset(boolean recoverMissingEffect) {
         refreshSavedPresetState();
-        return applyCurrentPresetState();
+        return applyCurrentPresetState(recoverMissingEffect);
     }
 
     private Preset refreshSavedPresetState() {
@@ -306,7 +343,7 @@ public final class GlobalEqForegroundService extends Service {
         return currentPreset;
     }
 
-    private Preset applyCurrentPresetState() {
+    private Preset applyCurrentPresetState(boolean recoverMissingEffect) {
         if (currentPreset == null) {
             currentPreset = Preset.flat(false);
         }
@@ -318,10 +355,18 @@ public final class GlobalEqForegroundService extends Service {
             resetSystemEqPlaybackState();
             engine.release();
         } else {
-            engine.apply(AudioProcessingPolicy.effectiveSystemPreset(
+            Preset effectivePreset = AudioProcessingPolicy.effectiveSystemPreset(
                     currentPreset,
                     currentProcessingMode,
-                    virtualBassModeIndex), currentProcessingMode, currentAdvancedModeConfig);
+                    virtualBassModeIndex);
+            if (recoverMissingEffect && !engine.isProcessingOperational()) {
+                engine.applyWithFullReset(
+                        effectivePreset,
+                        currentProcessingMode,
+                        currentAdvancedModeConfig);
+            } else {
+                engine.apply(effectivePreset, currentProcessingMode, currentAdvancedModeConfig);
+            }
             syncSystemEqPlaybackState();
         }
         syncDvcState(deviceMonitor.currentOutputDevice());
@@ -619,6 +664,7 @@ public final class GlobalEqForegroundService extends Service {
         if (stopping) {
             return;
         }
+        cancelTaskRemovalRecovery();
         stopping = true;
         instanceRunning = false;
         if (repository != null) {
@@ -649,6 +695,80 @@ public final class GlobalEqForegroundService extends Service {
                 stopSelf();
             });
         });
+    }
+
+    private void scheduleTaskRemovalRecovery() {
+        AlarmManager alarmManager = getSystemService(AlarmManager.class);
+        if (alarmManager == null) {
+            return;
+        }
+        PendingIntent recovery = taskRemovalRecoveryPendingIntent(
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        long triggerAtMs = SystemClock.elapsedRealtime() + TASK_REMOVAL_RECOVERY_DELAY_MS;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || alarmManager.canScheduleExactAlarms()) {
+            try {
+                alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerAtMs,
+                        recovery);
+                return;
+            } catch (SecurityException ignored) {
+                // Fall through to the permission-free recovery alarm.
+            }
+        }
+        alarmManager.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerAtMs,
+                recovery);
+    }
+
+    /**
+     * Xiaomi OS may reclaim the process immediately after removing the recent-task card. Recreate
+     * the visible task while this foreground service still has the short background-start grace
+     * period granted to the just-visible activity. If the ROM blocks that launch, the alarm and
+     * START_STICKY paths below remain available as fallbacks.
+     */
+    private void restoreActivityAfterTaskRemoved() {
+        Intent launchIntent = new Intent(this, MainActivity.class)
+                .setPackage(getPackageName())
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        try {
+            startActivity(launchIntent);
+        } catch (RuntimeException ignored) {
+            // Background activity launches are vendor-controlled. Service recovery still works
+            // when the launcher refuses to recreate the task here.
+        }
+    }
+
+    private void cancelTaskRemovalRecovery() {
+        PendingIntent recovery = taskRemovalRecoveryPendingIntent(
+                PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE);
+        if (recovery == null) {
+            return;
+        }
+        AlarmManager alarmManager = getSystemService(AlarmManager.class);
+        if (alarmManager != null) {
+            alarmManager.cancel(recovery);
+        }
+        recovery.cancel();
+    }
+
+    private PendingIntent taskRemovalRecoveryPendingIntent(int flags) {
+        return PendingIntent.getForegroundService(
+                this,
+                TASK_REMOVAL_RECOVERY_REQUEST_CODE,
+                taskRemovalRecoveryIntent(),
+                flags);
+    }
+
+    private Intent taskRemovalRecoveryIntent() {
+        return new Intent(this, GlobalEqForegroundService.class)
+                .setAction(ACTION_RECOVER_AFTER_TASK_REMOVED)
+                .setPackage(getPackageName());
     }
 
     private void stopSystemEffectsNow() {

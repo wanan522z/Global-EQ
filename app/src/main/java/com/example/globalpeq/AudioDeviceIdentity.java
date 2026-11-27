@@ -92,8 +92,9 @@ final class AudioDeviceIdentity {
         if (device == null || bluetoothDevice == null) {
             return false;
         }
-        return normalizeAddress(readAddress(null, device))
-                .equals(normalizeAddress(readBluetoothDeviceAddress(bluetoothDevice)));
+        String bluetoothAddress = normalizeAddress(readBluetoothDeviceAddress(bluetoothDevice));
+        return !bluetoothAddress.isEmpty()
+                && bluetoothAddress.equals(normalizeAddress(readAddress(null, device)));
     }
 
     private static String buildIdentitySuffix(Context context, AudioDeviceInfo device) {

@@ -107,6 +107,10 @@ final class PowerampDynamicsProcessing {
         return effect.getEnabled();
     }
 
+    boolean hasControl() {
+        return effect != null && effect.hasControl();
+    }
+
     void setEnabled(boolean enabled) {
         checkStatus(effect.setEnabled(enabled), "setEnabled");
         if (effect.getEnabled() != enabled) {

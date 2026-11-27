@@ -27,6 +27,9 @@ final class AudioOutputDeviceMonitor {
     private static final long ACTIVE_ROUTE_HOLD_MS = 5000L;
     private static final long ROUTE_POLL_INTERVAL_MS = 1200L;
     private static final int PLAYER_STATE_STARTED = 2;
+    private static final AudioAttributes MEDIA_ATTRIBUTES = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .build();
 
     interface Listener {
         void onOutputDeviceChanged(AudioOutputDevice device);
@@ -59,6 +62,7 @@ final class AudioOutputDeviceMonitor {
     private BluetoothProfile headsetProfile;
     private AudioOutputDevice lastPlaybackRoutedDevice;
     private long lastPlaybackRoutedAtMs;
+    private int mostRecentlyAddedMediaBluetoothId = -1;
     private String lastDispatchedKey = "";
 
     AudioOutputDeviceMonitor(Context context) {
@@ -68,11 +72,29 @@ final class AudioOutputDeviceMonitor {
         deviceCallback = new AudioDeviceCallback() {
             @Override
             public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                for (AudioDeviceInfo device : addedDevices) {
+                    if (!isMediaOutput(device)) {
+                        continue;
+                    }
+                    lastPlaybackRoutedDevice = null;
+                    if (isBluetoothType(device.getType())) {
+                        mostRecentlyAddedMediaBluetoothId = device.getId();
+                    }
+                }
                 notifyCurrentOutput();
             }
 
             @Override
             public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                for (AudioDeviceInfo device : removedDevices) {
+                    if (!isMediaOutput(device)) {
+                        continue;
+                    }
+                    lastPlaybackRoutedDevice = null;
+                    if (device.getId() == mostRecentlyAddedMediaBluetoothId) {
+                        mostRecentlyAddedMediaBluetoothId = -1;
+                    }
+                }
                 notifyCurrentOutput();
             }
         };
@@ -138,24 +160,55 @@ final class AudioOutputDeviceMonitor {
             audioManager.unregisterAudioPlaybackCallback(playbackCallback);
         }
         closeBluetoothProfiles();
+        lastPlaybackRoutedDevice = null;
+        mostRecentlyAddedMediaBluetoothId = -1;
         listener = null;
         playbackActivityListener = null;
     }
 
     AudioOutputDevice currentOutputDevice() {
-        AudioOutputDevice activeBluetoothDevice = resolveActiveBluetoothOutputDevice();
-        if (activeBluetoothDevice != null) {
-            return activeBluetoothDevice;
-        }
         AudioOutputDevice playbackRouted = resolvePlaybackRoutedOutputDevice();
         if (playbackRouted != null) {
             return playbackRouted;
+        }
+        // The media route also reflects output switches while playback is paused.
+        AudioOutputDevice systemMediaRoute = resolveSystemMediaOutputDevice();
+        if (systemMediaRoute != null) {
+            return systemMediaRoute;
+        }
+        AudioOutputDevice activeA2dp = resolveBluetoothOutputDevice(
+                readActiveBluetoothDevice(a2dpProfile), AudioDeviceInfo.TYPE_BLUETOOTH_A2DP);
+        if (activeA2dp != null) {
+            return activeA2dp;
         }
         AudioOutputDevice recentPlaybackRoute = resolveRecentPlaybackRoutedOutputDevice();
         if (recentPlaybackRoute != null) {
             return recentPlaybackRoute;
         }
         return resolveFallbackOutputDevice();
+    }
+
+    private AudioOutputDevice resolveSystemMediaOutputDevice() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return null;
+        }
+        try {
+            AudioDeviceInfo best = null;
+            for (AudioDeviceInfo device : audioManager.getAudioDevicesForAttributes(MEDIA_ATTRIBUTES)) {
+                if (!isMediaOutput(device)) {
+                    continue;
+                }
+                if (isExternal(device)) {
+                    return describe(device);
+                }
+                if (best == null) {
+                    best = device;
+                }
+            }
+            return best == null ? null : describe(best);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     boolean hasRelevantActivePlayback() {
@@ -172,6 +225,8 @@ final class AudioOutputDeviceMonitor {
     private AudioOutputDevice resolveFallbackOutputDevice() {
         AudioDeviceInfo[] devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
         AudioDeviceInfo external = null;
+        AudioDeviceInfo latestMediaBluetooth = null;
+        AudioDeviceInfo sco = null;
         AudioDeviceInfo speaker = null;
         AudioDeviceInfo safeSpeaker = null;
         AudioDeviceInfo earpiece = null;
@@ -180,8 +235,19 @@ final class AudioOutputDeviceMonitor {
             if (device == null || !device.isSink()) {
                 continue;
             }
-            if (isExternal(device) && external == null) {
-                external = device;
+            if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                if (sco == null) {
+                    sco = device;
+                }
+                continue;
+            }
+            if (isExternal(device)) {
+                if (external == null) {
+                    external = device;
+                }
+                if (device.getId() == mostRecentlyAddedMediaBluetoothId) {
+                    latestMediaBluetooth = device;
+                }
                 continue;
             }
             switch (device.getType()) {
@@ -207,9 +273,15 @@ final class AudioOutputDeviceMonitor {
                     break;
             }
         }
-        AudioDeviceInfo best = external;
+        AudioDeviceInfo best = external != null && isBluetoothType(external.getType())
+                && latestMediaBluetooth != null ? latestMediaBluetooth : external;
         if (best == null && isCommunicationMode() && !isSpeakerphoneEnabled()) {
-            best = earpiece;
+            AudioOutputDevice activeHeadset = resolveBluetoothOutputDevice(
+                    readActiveBluetoothDevice(headsetProfile), AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
+            if (activeHeadset != null) {
+                return activeHeadset;
+            }
+            best = sco != null ? sco : earpiece;
         }
         if (best == null) {
             best = speaker != null ? speaker : safeSpeaker;
@@ -239,40 +311,14 @@ final class AudioOutputDeviceMonitor {
         }
     }
 
-    private AudioOutputDevice resolveActiveBluetoothOutputDevice() {
-        BluetoothDevice activeA2dpDevice = readActiveBluetoothDevice(a2dpProfile);
-        AudioOutputDevice resolvedA2dp = resolveBluetoothOutputDevice(
-                activeA2dpDevice,
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP);
-        if (resolvedA2dp != null) {
-            rememberPlaybackRoutedDevice(resolvedA2dp);
-            return resolvedA2dp;
-        }
-
-        BluetoothDevice activeHeadsetDevice = readActiveBluetoothDevice(headsetProfile);
-        AudioOutputDevice resolvedHeadset = resolveBluetoothOutputDevice(
-                activeHeadsetDevice,
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
-        if (resolvedHeadset != null) {
-            rememberPlaybackRoutedDevice(resolvedHeadset);
-            return resolvedHeadset;
-        }
-        return null;
-    }
-
     private AudioOutputDevice resolveBluetoothOutputDevice(BluetoothDevice bluetoothDevice, int type) {
         if (bluetoothDevice == null) {
             return null;
         }
         AudioDeviceInfo[] devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
         for (AudioDeviceInfo device : devices) {
-            if (device == null || !device.isSink() || !isSelectableOutput(device)) {
-                continue;
-            }
-            if (device.getType() != type && !isBluetoothType(device.getType())) {
-                continue;
-            }
-            if (AudioDeviceIdentity.matchesBluetoothAddress(device, bluetoothDevice)) {
+            if (isSelectableOutput(device) && device.getType() == type
+                    && AudioDeviceIdentity.matchesBluetoothAddress(device, bluetoothDevice)) {
                 return describe(device);
             }
         }
@@ -418,7 +464,7 @@ final class AudioOutputDeviceMonitor {
                     continue;
                 }
                 AudioDeviceInfo routedDevice = readPlaybackDeviceInfo(configuration);
-                if (routedDevice == null || !routedDevice.isSink() || !isSelectableOutput(routedDevice)) {
+                if (!isMediaOutput(routedDevice)) {
                     continue;
                 }
                 AudioOutputDevice described = describe(routedDevice);
@@ -595,6 +641,10 @@ final class AudioOutputDeviceMonitor {
                 || type == AudioDeviceInfo.TYPE_BLE_SPEAKER
                 || type == AudioDeviceInfo.TYPE_BLE_BROADCAST
                 || type == AudioDeviceInfo.TYPE_HEARING_AID;
+    }
+
+    private boolean isMediaOutput(AudioDeviceInfo device) {
+        return isSelectableOutput(device) && device.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_SCO;
     }
 
     private boolean isSelectableOutput(AudioDeviceInfo device) {

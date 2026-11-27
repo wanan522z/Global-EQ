@@ -425,12 +425,10 @@ final class GlobalEqualizerEngine {
     }
 
     private float dvcLimiterThresholdDb(AdvancedModeConfig config) {
-        // On session 0 the media-volume attenuation is already present at the DP input. Keep the
-        // limiter at the real digital ceiling; raising it by the same headroom a second time would
-        // allow the output-mix signal itself to exceed full scale.
-        return dynamicsAudioSessionId == GLOBAL_AUDIO_SESSION
-                ? normalLimiterThresholdDb(config)
-                : dvcEqPeakBudgetDb(config);
+        // The limiter and the static EQ/pregain scaler must use the same final-peak budget.
+        // Otherwise session 0 can accept a response covered by media-volume headroom while the
+        // limiter still treats it as an over and repeatedly compresses/release-pumps the signal.
+        return dvcEqPeakBudgetDb(config);
     }
 
     boolean supportsDvcProcessing() {
@@ -440,6 +438,23 @@ final class GlobalEqualizerEngine {
 
     synchronized boolean isDvcModeActive() {
         return dvcActive;
+    }
+
+    synchronized boolean isProcessingOperational() {
+        try {
+            if (!hasActiveEffect() || !isActiveEffectEnabled()) {
+                return false;
+            }
+            if (powerampDynamicsProcessing != null) {
+                return powerampDynamicsProcessing.hasControl();
+            }
+            if (dynamicsProcessing != null) {
+                return dynamicsProcessing.hasControl();
+            }
+            return equalizer != null && equalizer.hasControl();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     synchronized void setDvcVolumeHeadroomDb(float headroomDb) {
@@ -968,9 +983,16 @@ final class GlobalEqualizerEngine {
                     DYNAMICS_MIN_LEVEL_MB / 100f,
                     DYNAMICS_MAX_LEVEL_MB / 100f);
         }
-        // Pregain is an explicit user choice. DVC headroom protection is applied only to positive
-        // EQ response bands, so boosting one frequency never turns into broadband attenuation.
-        return clamp(presetGainDb, DVC_INPUT_MIN_DB, DYNAMICS_MAX_LEVEL_MB / 100f);
+        // Positive pregain consumes the same finite gain budget as positive EQ. Leaving it
+        // uncapped forces the limiter to become a broadband compressor even after the EQ response
+        // itself has been scaled safely. Negative pregain remains an explicit user choice.
+        float maximumSafePositivePregainDb = Math.max(
+                0f,
+                dvcEqPeakBudgetDb(dynamicsConfig));
+        return clamp(
+                Math.min(presetGainDb, maximumSafePositivePregainDb),
+                DVC_INPUT_MIN_DB,
+                DYNAMICS_MAX_LEVEL_MB / 100f);
     }
 
     private static float presetPregainDb(Preset preset) {
@@ -1515,11 +1537,12 @@ final class GlobalEqualizerEngine {
         dvcRequestedEqPeakGainDb = Float.isFinite(requestedEqPeakGainDb)
                 ? requestedEqPeakGainDb
                 : 0f;
-        float pregainDb = presetPregainDb(preset);
-        dvcRequestedFinalPeakGainDb = pregainDb + dvcRequestedEqPeakGainDb;
+        float requestedPregainDb = presetPregainDb(preset);
+        float appliedPregainDb = targetPreEqInputGainDb(preset);
+        dvcRequestedFinalPeakGainDb = requestedPregainDb + dvcRequestedEqPeakGainDb;
         float availableFinalPeakDb = dvcEqPeakBudgetDb(dynamicsConfig);
         if (dvcRequestedEqPeakGainDb <= 0f
-                || dvcRequestedFinalPeakGainDb <= availableFinalPeakDb) {
+                || appliedPregainDb + dvcRequestedEqPeakGainDb <= availableFinalPeakDb) {
             dvcPositiveGainScale = 1f;
             return;
         }
@@ -1528,7 +1551,7 @@ final class GlobalEqualizerEngine {
         // peak instead of being discarded by per-filter dead bands.
         float positiveEqBudgetDb = Math.max(
                 0f,
-                availableFinalPeakDb - pregainDb);
+                availableFinalPeakDb - appliedPregainDb);
         dvcPositiveGainScale = clamp(
                 positiveEqBudgetDb / dvcRequestedEqPeakGainDb,
                 0f,
